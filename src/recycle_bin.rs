@@ -3,6 +3,7 @@ use anyhow::{bail, Context, Result};
 use rusqlite::{params, Connection};
 use std::{
     fs,
+    io::Read,
     path::{Path, PathBuf},
 };
 use walkdir::WalkDir;
@@ -35,11 +36,26 @@ fn utf16(b: &[u8]) -> String {
             .collect::<Vec<_>>(),
     )
 }
+fn regular(path: &Path) -> Option<fs::Metadata> {
+    let meta = path.symlink_metadata().ok()?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if meta.file_attributes() & 0x400 != 0 {
+            return None;
+        }
+    }
+    meta.is_file().then_some(meta)
+}
 fn signature(path: &Path) -> String {
-    let Ok(b) = fs::read(path) else {
+    let mut h = Vec::with_capacity(16);
+    if regular(path).is_none()
+        || fs::File::open(path)
+            .and_then(|f| f.take(16).read_to_end(&mut h))
+            .is_err()
+    {
         return "Missing content".into();
-    };
-    let h = &b[..b.len().min(16)];
+    }
     if h.starts_with(b"MZ") {
         "Windows executable"
     } else if h.starts_with(b"%PDF-") {
@@ -56,14 +72,15 @@ fn signature(path: &Path) -> String {
     .into()
 }
 fn parse(path: &Path) -> Result<Entry> {
-    let b = fs::read(path)?;
+    let mut b = Vec::new();
+    fs::File::open(path)?.take(128 * 1024).read_to_end(&mut b)?;
     if b.len() < 24 {
         bail!("short $I file")
     };
     let version = u64le(&b, 0)?;
     let size = u64le(&b, 8)?;
     let deletion = time::forensic(time::filetime(u64le(&b, 16)?));
-    let start = if version >= 2 {
+    let start = if version == 2 {
         let chars = u32::from_le_bytes(
             b.get(24..28)
                 .context("missing v2 path length")?
@@ -71,9 +88,14 @@ fn parse(path: &Path) -> Result<Entry> {
         ) as usize;
         let end = 28usize.checked_add(chars * 2).context("path overflow")?;
         utf16(b.get(28..end).context("truncated v2 path")?)
-    } else {
+    } else if version == 1 {
         utf16(b.get(24..).unwrap_or_default())
+    } else {
+        bail!("unknown Recycle Bin metadata version")
     };
+    if start.is_empty() {
+        bail!("missing original path")
+    }
     let name = path.file_name().unwrap_or_default().to_string_lossy();
     let suffix = name.strip_prefix("$I").context("not an $I file")?;
     let r_path = path.with_file_name(format!("$R{suffix}"));
@@ -83,10 +105,10 @@ fn parse(path: &Path) -> Result<Entry> {
         .unwrap_or_default()
         .to_string_lossy()
         .into_owned();
-    let status = match fs::metadata(&r_path) {
-        Ok(m) if m.len() == size => "Recoverable (size matches)",
-        Ok(_) => "Partial or changed",
-        Err(_) => "Content unavailable",
+    let status = match regular(&r_path) {
+        Some(m) if m.len() == size => "Recoverable (size matches)",
+        Some(_) => "Partial or changed",
+        None => "Content unavailable",
     }
     .into();
     Ok(Entry {
@@ -117,7 +139,14 @@ pub fn run(input: &Path, output: &Path) -> Result<usize> {
     let tx = db.transaction()?;
     let mut n = 0;
     for p in files {
-        let e = parse(&p).with_context(|| format!("parse {}", p.display()))?;
+        let e = match parse(&p) {
+            Ok(entry) => entry,
+            Err(e) if input.is_dir() => {
+                eprintln!("Skipped {}: {e}", p.display());
+                continue;
+            }
+            Err(e) => return Err(e),
+        };
         let filename = Path::new(&e.original_path)
             .file_name()
             .unwrap_or_default()
@@ -152,6 +181,9 @@ pub fn run(input: &Path, output: &Path) -> Result<usize> {
         )?;
         n += 1
     }
+    if n == 0 {
+        bail!("No readable Recycle Bin metadata found")
+    }
     tx.commit()?;
     Ok(n)
 }
@@ -159,6 +191,34 @@ pub fn run(input: &Path, output: &Path) -> Result<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn ignores_unrelated_metadata_and_reads_v1_with_adjacent_content() {
+        let temp = tempfile::tempdir().unwrap();
+        let sid = temp.path().join("S-1-5-21");
+        fs::create_dir_all(&sid).unwrap();
+        let mut b = vec![0; 24];
+        b[0] = 1;
+        b[8] = 6;
+        b.extend(
+            r"C:\Docs\one.pdf"
+                .encode_utf16()
+                .chain([0])
+                .flat_map(u16::to_le_bytes),
+        );
+        fs::write(sid.join("$IABC.pdf"), b).unwrap();
+        fs::write(sid.join("$RABC.pdf"), b"%PDF-1").unwrap();
+        fs::write(sid.join("$INDEX_ALLOCATION"), [0; 512]).unwrap();
+        let output = temp.path().join("recycle.db");
+        assert_eq!(run(&sid, &output).unwrap(), 1);
+        let db = Connection::open(output).unwrap();
+        assert_eq!(
+            db.query_row("SELECT file_signature FROM recycle_bin_entries", [], |r| {
+                r.get::<_, String>(0)
+            })
+            .unwrap(),
+            "PDF document"
+        );
+    }
     #[test]
     fn parses_v2_metadata_and_correlates_content() {
         let root = std::env::temp_dir().join(format!("dfir-recycle-{}", std::process::id()));

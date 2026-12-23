@@ -63,12 +63,17 @@ fn id_map(ese: &EseDb) -> Result<(HashMap<u32, String>, HashMap<u32, String>)> {
         }
         let cols: Vec<String> = t
             .iter_columns()?
-            .filter_map(|c| c.ok()?.name().ok())
-            .collect();
+            .map(|c| c.and_then(|column| column.name()))
+            .collect::<std::io::Result<_>>()?;
         for rr in t.iter_records()? {
             let Ok(r) = rr else { continue };
-            let vals: Vec<Value> = r.iter_values()?.filter_map(Result::ok).collect();
-            let get = |n: &str| cols.iter().position(|c| c == n).and_then(|i| vals.get(i));
+            // An unreadable field must not shift the following fields.
+            let vals: Vec<_> = r.iter_values()?.map(Result::ok).collect();
+            let get = |n: &str| {
+                cols.iter()
+                    .position(|c| c == n)
+                    .and_then(|i| vals.get(i)?.as_ref())
+            };
             let Some(index) = get("IdIndex").and_then(Value::to_u32) else {
                 continue;
             };
@@ -76,8 +81,11 @@ fn id_map(ese: &EseDb) -> Result<(HashMap<u32, String>, HashMap<u32, String>)> {
             let Some(blob) = get("IdBlob").and_then(Value::as_bytes) else {
                 continue;
             };
-            if kind == 0 {
-                apps.insert(index, decode_utf16(blob));
+            if matches!(kind, 0..=2) {
+                let text = decode_utf16(blob);
+                if !text.is_empty() {
+                    apps.insert(index, text);
+                }
             } else if kind == 3 {
                 if let Some(s) = decode_sid(blob) {
                     users.insert(index, s);
@@ -113,6 +121,31 @@ pub fn run(input: &Path, output: &Path) -> Result<usize> {
                     JsonValue::String(value),
                 );
             }
+            if let Some(t) = object
+                .get("TimeStamp")
+                .and_then(JsonValue::as_str)
+                .and_then(|v| chrono::DateTime::parse_from_rfc3339(v).ok())
+            {
+                object.insert(
+                    "TimeStampUTC".into(),
+                    JsonValue::String(t.to_utc().format("%Y-%m-%d %H:%M:%S%.6f UTC").to_string()),
+                );
+            }
+            if let Some(t) = object
+                .get("ConnectStartTime")
+                .and_then(JsonValue::as_str)
+                .and_then(|v| v.parse().ok())
+                .and_then(crate::time::filetime)
+            {
+                object.insert(
+                    "ConnectStartUTC".into(),
+                    JsonValue::String(format!(
+                        "{}.{:07} UTC",
+                        t.format("%Y-%m-%d %H:%M:%S"),
+                        t.timestamp_subsec_nanos() / 100
+                    )),
+                );
+            }
             if let Some(id) = object
                 .get("AppId")
                 .and_then(JsonValue::as_str)
@@ -138,7 +171,7 @@ pub fn run(input: &Path, output: &Path) -> Result<usize> {
             total += 1
         }
     }
-    tx.execute("INSERT INTO srum_metadata(parsed_at,srudb_path,total_records_parsed,parsing_duration_seconds,notes)VALUES(?1,?2,?3,?4,?5)",params![crate::time::now(),input.display().to_string(),total,start.elapsed().as_secs_f64(),format!("All ESE tables preserved; resolved {} application and {} user identifiers",apps.len(),users.len())])?;
+    tx.execute("INSERT INTO srum_metadata(parsed_at,srudb_path,total_records_parsed,parsing_duration_seconds,notes)VALUES(?1,?2,?3,?4,?5)",params![crate::time::now(),input.display().to_string(),total,start.elapsed().as_secs_f64(),format!("Resolved {} application and {} user identifiers",apps.len(),users.len())])?;
     tx.commit()?;
     Ok(total)
 }

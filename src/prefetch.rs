@@ -209,13 +209,14 @@ pub fn run(input: &Path, output: &Path) -> Result<usize> {
     let tx = db.transaction()?;
     let mut n = 0;
     for p in paths {
-        let r = match parse(&p) {
+        let mut r = match parse(&p) {
             Ok(record) => record,
             Err(error) => {
                 eprintln!("Skipped {}: {error:#}", p.display());
                 continue;
             }
         };
+        r.source = crate::windows::relative_source(input, &p);
         let last = r.run_times.first().cloned();
         tx.execute("INSERT INTO prefetch_data VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12) ON CONFLICT(filename,hash) DO UPDATE SET run_count=excluded.run_count,last_executed=excluded.last_executed,run_times=excluded.run_times,volumes=excluded.volumes,directories=excluded.directories,resources=excluded.resources,created_on=excluded.created_on,modified_on=excluded.modified_on,accessed_on=excluded.accessed_on",params![r.source,r.executable,r.hash,r.run_count,last,serde_json::to_string(&r.run_times)?,serde_json::to_string(&r.volumes)?,serde_json::to_string(&r.directories)?,serde_json::to_string(&r.resources)?,r.created,r.modified,r.accessed])?;
         n += 1;
