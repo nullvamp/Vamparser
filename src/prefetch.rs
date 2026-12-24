@@ -147,12 +147,14 @@ fn parse(path: &Path) -> Result<Record> {
     let (run_at, run_slots, count_at) = match version {
         17 => (info + 36, 1, info + 60),
         23 => (info + 44, 1, info + 68),
-        26 => (info + 44, 8, info + 116),
+        // File metrics start immediately after the file information block.
+        // A 212-byte v30/31 block places the count eight bytes earlier.
+        30 | 31 if u32le(&b, info)? == 296 => (info + 44, 8, info + 116),
         _ => (info + 44, 8, info + 124),
     };
     let mut run_times = Vec::new();
     for i in 0..run_slots {
-        if let Some(dt) = time::forensic(time::filetime(u64le(&b, run_at + i * 8)?)) {
+        if let Some(dt) = time::windows(u64le(&b, run_at + i * 8)?) {
             run_times.push(dt)
         }
     }
@@ -208,10 +210,12 @@ pub fn run(input: &Path, output: &Path) -> Result<usize> {
     schema(&db)?;
     let tx = db.transaction()?;
     let mut n = 0;
+    let mut skipped = 0;
     for p in paths {
         let mut r = match parse(&p) {
             Ok(record) => record,
             Err(error) => {
+                skipped += 1;
                 eprintln!("Skipped {}: {error:#}", p.display());
                 continue;
             }
@@ -221,6 +225,9 @@ pub fn run(input: &Path, output: &Path) -> Result<usize> {
         tx.execute("INSERT INTO prefetch_data VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12) ON CONFLICT(filename,hash) DO UPDATE SET run_count=excluded.run_count,last_executed=excluded.last_executed,run_times=excluded.run_times,volumes=excluded.volumes,directories=excluded.directories,resources=excluded.resources,created_on=excluded.created_on,modified_on=excluded.modified_on,accessed_on=excluded.accessed_on",params![r.source,r.executable,r.hash,r.run_count,last,serde_json::to_string(&r.run_times)?,serde_json::to_string(&r.volumes)?,serde_json::to_string(&r.directories)?,serde_json::to_string(&r.resources)?,r.created,r.modified,r.accessed])?;
         n += 1;
     }
+    if skipped > 0 && n == 0 {
+        bail!("None of the {skipped} Prefetch files could be read");
+    }
     tx.commit()?;
     Ok(n)
 }
@@ -229,6 +236,27 @@ pub fn run(input: &Path, output: &Path) -> Result<usize> {
 mod tests {
     use super::*;
     use std::fs;
+    #[test]
+    fn layout_controls_the_counter_and_unreadable_input_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("calc.pf");
+        for (version, metrics, offset) in [
+            (26u32, 304u32, 124),
+            (30, 296, 116),
+            (31, 296, 116),
+            (30, 304, 124),
+        ] {
+            let mut b = vec![0u8; 304];
+            b[..4].copy_from_slice(&version.to_le_bytes());
+            b[4..8].copy_from_slice(b"SCCA");
+            b[84..88].copy_from_slice(&metrics.to_le_bytes());
+            b[84 + offset] = 7;
+            fs::write(&path, b).unwrap();
+            assert_eq!(parse(&path).unwrap().run_count, 7);
+        }
+        fs::write(&path, b"MAM").unwrap();
+        assert!(run(&path, &dir.path().join("bad.db")).is_err());
+    }
     #[test]
     fn rejects_short_and_bad_signature() {
         let root = std::env::temp_dir().join(format!("vamparser-prefetch-{}", std::process::id()));

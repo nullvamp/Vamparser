@@ -15,7 +15,7 @@ struct Entry {
     size: u64,
     i_path: PathBuf,
     r_path: PathBuf,
-    sid: String,
+    sid: Option<String>,
     signature: String,
     status: String,
 }
@@ -45,11 +45,11 @@ fn regular(path: &Path) -> Option<fs::Metadata> {
             return None;
         }
     }
-    meta.is_file().then_some(meta)
+    (meta.is_file() || meta.is_dir()).then_some(meta)
 }
 fn signature(path: &Path) -> String {
     let mut h = Vec::with_capacity(16);
-    if regular(path).is_none()
+    if !regular(path).is_some_and(|m| m.is_file())
         || fs::File::open(path)
             .and_then(|f| f.take(16).read_to_end(&mut h))
             .is_err()
@@ -79,7 +79,7 @@ fn parse(path: &Path) -> Result<Entry> {
     };
     let version = u64le(&b, 0)?;
     let size = u64le(&b, 8)?;
-    let deletion = time::forensic(time::filetime(u64le(&b, 16)?));
+    let deletion = time::windows(u64le(&b, 16)?);
     let start = if version == 2 {
         let chars = u32::from_le_bytes(
             b.get(24..28)
@@ -102,10 +102,22 @@ fn parse(path: &Path) -> Result<Entry> {
     let sid = path
         .parent()
         .and_then(Path::file_name)
-        .unwrap_or_default()
-        .to_string_lossy()
-        .into_owned();
+        .and_then(|s| s.to_str())
+        .filter(|s| {
+            let Some(parts) = s.strip_prefix("S-1-") else {
+                return false;
+            };
+            let mut iter = parts.split('-');
+            let Some(auth) = iter.next() else {
+                return false;
+            };
+            (1..=15).contains(&iter.clone().count())
+                && auth.parse::<u64>().is_ok_and(|a| a < 1 << 48)
+                && iter.all(|v| v.bytes().all(|c| c.is_ascii_digit()) && v.parse::<u32>().is_ok())
+        })
+        .map(str::to_owned);
     let status = match regular(&r_path) {
+        Some(m) if m.is_dir() => "Folder present",
         Some(m) if m.len() == size => "Recoverable (size matches)",
         Some(_) => "Partial or changed",
         None => "Content unavailable",
@@ -116,7 +128,11 @@ fn parse(path: &Path) -> Result<Entry> {
         deletion,
         size,
         i_path: path.to_owned(),
-        signature: signature(&r_path),
+        signature: if regular(&r_path).is_some_and(|m| m.is_dir()) {
+            "Folder".into()
+        } else {
+            signature(&r_path)
+        },
         r_path,
         sid,
         status,
@@ -136,6 +152,12 @@ pub fn run(input: &Path, output: &Path) -> Result<usize> {
     files.sort();
     let mut db = Connection::open(output)?;
     schema(&db)?;
+    if db
+        .prepare("SELECT size_bytes FROM recycle_bin_entries")
+        .is_err()
+    {
+        db.execute_batch("ALTER TABLE recycle_bin_entries ADD COLUMN size_bytes TEXT")?;
+    }
     let tx = db.transaction()?;
     let mut n = 0;
     for p in files {
@@ -159,7 +181,7 @@ pub fn run(input: &Path, output: &Path) -> Result<usize> {
             format!("{:.2} MB", e.size as f64 / 1_048_576.)
         };
         tx.execute(
-            "INSERT INTO recycle_bin_entries VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
+            "INSERT INTO recycle_bin_entries VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",
             params![
                 filename,
                 e.original_path,
@@ -176,7 +198,8 @@ pub fn run(input: &Path, output: &Path) -> Result<usize> {
                 e.r_path.file_name().unwrap_or_default().to_string_lossy(),
                 e.signature,
                 e.status,
-                time::now()
+                time::now(),
+                e.size.to_string()
             ],
         )?;
         n += 1

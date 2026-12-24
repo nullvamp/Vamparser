@@ -17,6 +17,21 @@ pub fn forensic(value: Option<DateTime<Utc>>) -> Option<String> {
     value.map(|v| v.format("%Y-%m-%d %H:%M:%S%.6f UTC").to_string())
 }
 
+// Preserve the seventh FILETIME digit when present. Older clients and
+// databases already use six digits for microsecond-aligned timestamps.
+pub fn windows(v: u64) -> Option<String> {
+    let dt = filetime(v)?;
+    if v.is_multiple_of(10) {
+        forensic(Some(dt))
+    } else {
+        Some(format!(
+            "{}.{:07} UTC",
+            dt.format("%Y-%m-%d %H:%M:%S"),
+            v % 10_000_000
+        ))
+    }
+}
+
 pub fn now() -> String {
     forensic(Some(Utc::now())).unwrap()
 }

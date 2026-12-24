@@ -169,7 +169,7 @@ fn apply(log: &mut Log, data: &mut Vec<u8>) -> Result<u32> {
     Ok(count)
 }
 
-fn replay(input: &Path, primary: &[u8]) -> Result<(RegistryHive, String)> {
+fn replay(input: &Path, primary: &[u8]) -> Result<(RegistryHive, String, Vec<u8>)> {
     let mut logs = Vec::new();
     for suffix in [".LOG1", ".LOG2"] {
         if let Some(log) = candidate(input, primary, suffix)? {
@@ -190,29 +190,34 @@ fn replay(input: &Path, primary: &[u8]) -> Result<(RegistryHive, String)> {
         next = log.first + records;
         summary.push(format!("{} {}–{}", log.suffix, log.first, next - 1));
     }
-    let parsed = RegistryHive::from_bytes(image)?;
+    let parsed = RegistryHive::from_bytes(image.clone())?;
     parsed.root_key()?;
     let mut msg = format!("Registry log replay in memory ({})", summary.join(", "));
     if first > word(primary, 4) {
         msg.push_str(". Log starts after the hive header sequence. Earlier changes may be missing");
     }
-    Ok((parsed, msg))
+    Ok((parsed, msg, image))
 }
 
-pub(super) fn load(input: &Path) -> Result<(RegistryHive, String)> {
+pub(super) fn load(input: &Path) -> Result<(RegistryHive, String, Vec<u8>)> {
     let original = fs::read(input)?;
     ensure!(
         original.len() >= HEADER && valid(&original, 0),
         "Invalid primary hive header or checksum"
     );
     if word(&original, 4) == word(&original, 8) {
-        return Ok((RegistryHive::from_bytes(original)?, "Clean hive".into()));
+        return Ok((
+            RegistryHive::from_bytes(original.clone())?,
+            "Clean hive".into(),
+            original,
+        ));
     }
     let result = match replay(input, &original) {
         Ok(v) => v,
         Err(e) => (
-            RegistryHive::from_bytes(original)?,
+            RegistryHive::from_bytes(original.clone())?,
             format!("Dirty hive read without replay. Recent changes may be missing ({e})"),
+            original,
         ),
     };
     eprintln!("{}", result.1);
@@ -266,14 +271,14 @@ mod tests {
         log.extend(entry);
         fs::write(&hive, &old).unwrap();
         fs::write(&side, &log).unwrap();
-        let (recovered, status) = load(&hive).unwrap();
+        let (recovered, status, _) = load(&hive).unwrap();
         assert!(status.contains(".LOG2"));
         assert_eq!(recovered.root_key().unwrap().name(), "NewKey");
         assert_eq!(fs::read(&hive).unwrap(), old);
         assert_eq!(fs::read(&side).unwrap(), log);
         log[580] ^= 1;
         fs::write(&side, &log).unwrap();
-        let (original, status) = load(&hive).unwrap();
+        let (original, status, _) = load(&hive).unwrap();
         assert!(status.contains("page checksum"));
         assert_eq!(original.root_key().unwrap().name(), "OldKey");
         put(&mut old, 8, 5);

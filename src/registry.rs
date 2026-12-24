@@ -3,7 +3,9 @@ use anyhow::{bail, Result};
 mod artifacts;
 #[cfg(test)]
 mod fixtures;
+mod inventory;
 mod recovery;
+mod values;
 use regf::hive::RegistryKey;
 use rusqlite::{params, Connection, Transaction};
 use sha2::{Digest, Sha256};
@@ -50,18 +52,23 @@ fn activity(
     let dword = |n: usize| u32::from_le_bytes(raw[n..n + 4].try_into().unwrap());
     let (kind, subject, program, at) = if tail == "count"
         && lower.contains(r"\microsoft\windows\currentversion\explorer\userassist\")
-        && matches!(raw.len(), 16 | 68)
+        && matches!(raw.len(), 16 | 68 | 72)
     {
         let program = rot13(name);
         if program.starts_with("UEME_CTL") || program.is_empty() {
             return Ok(());
         }
         run = Some(dword(4));
-        if raw.len() == 68 {
+        if raw.len() >= 68 {
             focus = Some(dword(8));
             ms = Some(dword(12));
         }
-        ("userassist", None, program, raw.len() - 8)
+        (
+            "userassist",
+            None,
+            program,
+            if raw.len() == 16 { 8 } else { 60 },
+        )
     } else if tail.starts_with("s-1-")
         && parts.next() == Some("usersettings")
         && raw.len() == 24
@@ -84,7 +91,7 @@ fn activity(
         return Ok(());
     };
     let ticks = u64::from_le_bytes(raw[at..at + 8].try_into()?);
-    let observed = crate::time::forensic(crate::time::filetime(ticks));
+    let observed = crate::time::windows(ticks);
     let filename = program.rsplit(['\\', '/']).next().unwrap_or("");
     tx.execute(
         "INSERT OR REPLACE INTO registry_activity VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
@@ -124,6 +131,12 @@ fn visit(
     if !amcache {
         context.key(key, hive, path, tx)?;
     }
+    let mut fields = serde_json::Map::new();
+    let written = crate::time::forensic(key.last_written());
+    tx.execute(
+        "INSERT OR REPLACE INTO registry_keys VALUES(?,?,?)",
+        params![hive, path, written],
+    )?;
     for value in key.values().unwrap_or_else(|error| {
         eprintln!("Could not read Registry values in {path}: {error}");
         Vec::new()
@@ -134,23 +147,21 @@ fn visit(
             value.name()
         };
         let kind = value.data_type().name();
-        let raw = match value.raw_data() {
+        let raw = match values::raw(context.image, &value) {
             Ok(bytes) => bytes,
             Err(e) => {
                 eprintln!("Unreadable Registry value {path} / {name}: {e}");
                 continue;
             }
         };
-        let data = format!(
-            "{:?}",
-            regf::RegistryValue::from_bytes(value.data_type(), &raw)
-        );
+        let decoded = regf::RegistryValue::from_bytes(value.data_type(), &raw);
+        let data = format!("{decoded:?}");
         let hash = format!("{:x}", Sha256::digest(&raw));
         tx.execute(
             "INSERT OR REPLACE INTO registry_values VALUES(?1,?2,?3,?4,?5,?6,'Allocated')",
             params![hive, path, name, kind, data, hash],
         )?;
-        if kind == "REG_BINARY" && matches!(raw.len(), 16 | 24 | 68) {
+        if kind == "REG_BINARY" && matches!(raw.len(), 16 | 24 | 68 | 72) {
             activity(
                 tx,
                 hive,
@@ -162,9 +173,8 @@ fn visit(
             )?;
         }
         if amcache {
-            let lower = path.to_ascii_lowercase();
-            if let Some(pos) = lower.find("inventory") {
-                let inventory = path[pos..].split('\\').next().unwrap_or("Unknown");
+            if let Some(inventory) = inventory::category(path) {
+                fields.insert(name.clone(), inventory::json(&decoded));
                 let entry = path.rsplit('\\').next().unwrap_or("");
                 tx.execute(
                     "INSERT INTO amcache_inventory VALUES(?1,?2,?3,?4,?5,?6,?7)",
@@ -173,6 +183,9 @@ fn visit(
             }
         }
         count += 1;
+    }
+    if amcache && !fields.is_empty() {
+        inventory::insert(tx, path, &fields, written.as_deref())?;
     }
     for child in key.subkeys().unwrap_or_else(|error| {
         eprintln!("Could not read subkeys of {path}: {error}");
@@ -189,17 +202,20 @@ fn visit(
 }
 
 pub fn run(input: &Path, output: &Path, amcache: bool) -> Result<usize> {
-    let (parsed, recovery) = recovery::load(input)?;
+    let (parsed, recovery, image) = recovery::load(input)?;
     let root = parsed.root_key()?;
     let mut db = Connection::open(output)?;
     schema(&db)?;
     let tx = db.transaction()?;
     recovery::record(&tx, input, &recovery)?;
     let hive = input.file_name().unwrap_or_default().to_string_lossy();
-    if !amcache {
+    tx.execute_batch("CREATE TABLE IF NOT EXISTS registry_keys(hive TEXT,key_path TEXT,key_written_utc TEXT,PRIMARY KEY(hive,key_path)) WITHOUT ROWID;")?;
+    if amcache {
+        inventory::schema(&tx)?;
+    } else {
         artifacts::schema(&tx)?;
     }
-    let mut context = artifacts::Context::new(input, &parsed);
+    let mut context = artifacts::Context::new(input, &parsed, &image);
     let count = visit(&root, &root.name(), &hive, amcache, &tx, &mut context, 0)?;
     // Keep the CLI count consistent with the rows available in the output.
     let extra = if !amcache {
@@ -207,6 +223,7 @@ pub fn run(input: &Path, output: &Path, amcache: bool) -> Result<usize> {
             +(SELECT count(*) FROM registry_networks WHERE hive=?1)+(SELECT count(*) FROM registry_signatures WHERE hive=?1)
             +(SELECT count(*) FROM registry_usb WHERE hive=?1)+(SELECT count(*) FROM registry_activity WHERE hive=?1)",[hive.as_ref()],|r|r.get::<_,usize>(0))?
     } else {
+        inventory::link(&tx)?;
         0
     };
     tx.commit()?;
@@ -214,7 +231,7 @@ pub fn run(input: &Path, output: &Path, amcache: bool) -> Result<usize> {
 }
 
 pub fn shimcache_hive(input: &Path, output: &Path) -> Result<usize> {
-    let (hive, recovery) = recovery::load(input)?;
+    let (hive, recovery, image) = recovery::load(input)?;
     let sets = match artifacts::selected(&hive) {
         Some(n) => vec![format!("ControlSet{n:03}")],
         _ => vec![
@@ -227,7 +244,7 @@ pub fn shimcache_hive(input: &Path, output: &Path) -> Result<usize> {
         let path = format!(r"{set}\Control\Session Manager\AppCompatCache");
         if let Ok(key) = hive.open_key(&path) {
             if let Ok(value) = key.value("AppCompatCache") {
-                let rows = shimcache::run_bytes(&value.raw_data()?, output)?;
+                let rows = shimcache::run_bytes(&values::raw(&image, &value)?, output)?;
                 recovery::record(&Connection::open(output)?, input, &recovery)?;
                 return Ok(rows);
             }
@@ -262,6 +279,11 @@ mod tests {
         )
         .unwrap();
         assert_eq!(tx.query_row("SELECT program FROM registry_activity WHERE raw_run_count=7 AND focus_count=2 AND key_written_utc='later' AND observed_utc='1970-01-01 00:00:00.000000 UTC'",[],|r|r.get::<_,String>(0)).unwrap(),r"C:\Demo\App.exe");
+        let mut v5 = [0u8; 72];
+        v5[..68].copy_from_slice(&data);
+        v5[68..].fill(0xff);
+        activity(&tx, "NTUSER.DAT", ua, "Pnypp.rkr", &v5, None, "hash").unwrap();
+        assert_eq!(tx.query_row("SELECT count(*) FROM registry_activity WHERE raw_run_count=7 AND focus_count=2 AND observed_utc='1970-01-01 00:00:00.000000 UTC'",[],|r|r.get::<_,i64>(0)).unwrap(),2);
         data[..8].copy_from_slice(&ticks);
         for key in ["bam\\State", "dam", "unrelated"] {
             activity(

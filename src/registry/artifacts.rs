@@ -49,7 +49,8 @@ pub(super) fn selected(hive: &RegistryHive) -> Option<u32> {
         .filter(|v| (1..=999).contains(v))
 }
 
-pub(super) struct Context {
+pub(super) struct Context<'a> {
+    pub(super) image: &'a [u8],
     path: String,
     profile: Option<String>,
     current: Option<u32>,
@@ -184,9 +185,10 @@ fn profile(input: &Path) -> Option<String> {
     crate::windows::profile(input)
 }
 
-impl Context {
-    pub(super) fn new(input: &Path, hive: &RegistryHive) -> Self {
+impl<'a> Context<'a> {
+    pub(super) fn new(input: &Path, hive: &RegistryHive, image: &'a [u8]) -> Self {
         Self {
+            image,
             path: input.to_string_lossy().into_owned(),
             profile: profile(input),
             current: selected(hive),
@@ -440,7 +442,8 @@ impl Context {
         };
         let ranks = key
             .value("MRUListEx")
-            .and_then(|v| v.raw_data())
+            .ok()
+            .and_then(|v| super::values::raw(self.image, &v).ok())
             .map(|v| order(&v))
             .unwrap_or_default();
         let legacy = text(key, "MRUList").unwrap_or_default();
@@ -455,7 +458,9 @@ impl Context {
         }
         for value in key.values().unwrap_or_default() {
             let name = value.name();
-            let Ok(raw) = value.raw_data() else { continue };
+            let Ok(raw) = super::values::raw(self.image, &value) else {
+                continue;
+            };
             let mut rank = None;
             let mut app = None;
             let mut hint = None;

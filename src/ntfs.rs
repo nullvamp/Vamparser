@@ -29,7 +29,7 @@ fn utf16(b: &[u8]) -> String {
     )
 }
 fn stamp(v: u64) -> Option<String> {
-    time::forensic(time::filetime(v))
+    time::windows(v)
 }
 
 fn apply_fixup(record: &mut [u8]) -> bool {

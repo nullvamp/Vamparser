@@ -76,6 +76,73 @@ fn activity(
                 &["Image", "ProcessId", "ParentImage", "CommandLine"],
             )
         }
+        3 if sysmon => {
+            account = field("User");
+            (
+                "network_connection",
+                "Network connection",
+                &[
+                    "Image",
+                    "SourceIp",
+                    "SourcePort",
+                    "DestinationIp",
+                    "DestinationPort",
+                    "Protocol",
+                    "DestinationHostname",
+                ],
+            )
+        }
+        7 if sysmon => (
+            "image_loaded",
+            "Module loaded",
+            &["Image", "ImageLoaded", "Signature", "SignatureStatus"],
+        ),
+        11 if sysmon => ("file_created", "File created", &["Image", "TargetFilename"]),
+        23 | 26 if sysmon => (
+            "file_deleted",
+            "File deleted",
+            &["Image", "TargetFilename", "Hashes"],
+        ),
+        22 if sysmon => (
+            "dns_query",
+            "DNS query",
+            &["Image", "QueryName", "QueryResults"],
+        ),
+        12..=14 if sysmon => (
+            "registry_change",
+            "Registry change",
+            &["Image", "EventType", "TargetObject", "Details"],
+        ),
+        4104 if (provider.eq_ignore_ascii_case("Microsoft-Windows-PowerShell")
+            && channel.eq_ignore_ascii_case("Microsoft-Windows-PowerShell/Operational"))
+            || (provider.eq_ignore_ascii_case("PowerShellCore")
+                && channel.eq_ignore_ascii_case("PowerShellCore/Operational")) =>
+        {
+            (
+                "script_block",
+                "PowerShell script block",
+                &["Path", "ScriptBlockId", "MessageNumber", "MessageTotal"],
+            )
+        }
+        4648 if security => {
+            account = field("SubjectUserName");
+            (
+                "explicit_credentials",
+                "Logon attempted with explicit credentials",
+                &[
+                    "SubjectLogonId",
+                    "TargetUserName",
+                    "TargetServerName",
+                    "ProcessName",
+                    "IpAddress",
+                ],
+            )
+        }
+        5154 if security => (
+            "listener_allowed",
+            "Windows permitted a listener",
+            &["Application", "SourceAddress", "SourcePort", "Protocol"],
+        ),
         24 if sysmon => {
             account = field("User");
             (
@@ -259,6 +326,18 @@ pub fn run(input: &Path, output: &Path) -> Result<usize> {
 mod tests {
     use super::*;
     use std::fs;
+    #[test]
+    fn network_and_script_events_respect_the_provider_and_channel() {
+        let data = serde_json::json!({"DestinationIp":"192.0.2.1","DestinationPort":"443"});
+        let sysmon = "Microsoft-Windows-Sysmon";
+        let channel = "Microsoft-Windows-Sysmon/Operational";
+        assert!(activity(sysmon, channel, 3, &data)
+            .unwrap()
+            .2
+            .contains("192.0.2.1"));
+        assert!(activity("Other", channel, 3, &data).is_none());
+        assert!(activity(sysmon, channel, 4104, &data).is_none());
+    }
     #[test]
     fn distinguishes_remote_success_failure_and_unrelated_providers() {
         let fields = serde_json::json!({"TargetUserName":"Mira","TargetDomainName":"EXAMPLE","IpAddress":"192.0.2.1","LogonType":10});

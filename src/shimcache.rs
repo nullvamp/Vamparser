@@ -68,16 +68,26 @@ fn parse_modern(b: &[u8]) -> Result<Vec<Entry>> {
         }
         let position = u32::try_from(at).context("entry position overflow")?;
         let entry_size = u32le(b, at + 8)?;
-        let path_len = u16le(b, at + 12)? as usize;
-        let p0 = at + 14;
-        let p1 = p0.checked_add(path_len).context("path overflow")?;
-        let path = utf16(b.get(p0..p1).context("truncated path")?);
-        let modified = time::forensic(time::filetime(u64le(b, p1)?));
-        let data_size = u16le(b, p1 + 8)? as u32;
-        let end = p1 + 10 + data_size as usize;
-        if end > b.len() {
-            bail!("truncated ShimCache entry")
+        let end = at
+            .checked_add(12 + entry_size as usize)
+            .context("Shimcache entry overflow")?;
+        let payload = b.get(at + 12..end).context("Truncated Shimcache entry")?;
+        let path_len = u16le(payload, 0)? as usize;
+        let p1 = 2 + path_len;
+        let short_empty_field =
+            u32le(b, at + 4)? == 0 && payload.len() == p1 + 10 && u16le(payload, p1 + 8)? == 0;
+        let data_size = if short_empty_field {
+            0
+        } else {
+            u32le(payload, p1 + 8)?
         };
+        if !path_len.is_multiple_of(2)
+            || (!short_empty_field && p1 + 12 + data_size as usize != payload.len())
+        {
+            bail!("Invalid Shimcache record boundaries at byte {at}");
+        }
+        let path = utf16(&payload[2..p1]);
+        let modified = time::windows(u64le(payload, p1)?);
         let hash = format!("{:x}", Sha256::digest(&b[at..end]));
         out.push(Entry {
             path,
@@ -146,6 +156,18 @@ pub fn run_bytes(b: &[u8], output: &Path) -> Result<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn respects_the_32_bit_data_size() {
+        let mut bytes = b"10ts\0\0\0\0".to_vec();
+        bytes.extend((65536u32 + 16).to_le_bytes());
+        bytes.extend([2, 0, b'a', 0]);
+        bytes.extend([0; 8]);
+        bytes.extend(65536u32.to_le_bytes());
+        bytes.extend(vec![0; 65536]);
+        assert_eq!(parse(&bytes).unwrap()[0].data_size, 65536);
+        bytes[8] = 15;
+        assert!(parse(&bytes).is_err());
+    }
     #[test]
     fn rejects_empty_and_truncated_data() {
         assert!(parse(&[]).is_err());

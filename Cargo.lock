@@ -1721,17 +1721,19 @@ dependencies = [
 
 [[package]]
 name = "vamparser"
-version = "0.23.1"
+version = "0.24.0"
 dependencies = [
  "anyhow",
  "atlas-dsstore",
  "base64",
  "bzip2",
+ "cfb",
  "chrono",
  "clap",
  "crc32fast",
  "evtx",
  "flate2",
+ "forensicnomicon",
  "jiff",
  "jiff-tzdb",
  "libesedb",
