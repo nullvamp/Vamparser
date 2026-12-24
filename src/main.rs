@@ -314,6 +314,9 @@ enum Command {
         output: PathBuf,
         #[arg(long, default_value = "C:")]
         volume: String,
+        /// VampHunt disk import log for verifying nonresident Zone.Identifier streams.
+        #[arg(long)]
+        zone_manifest: Option<PathBuf>,
     },
     /// Parse an extracted NTFS $UsnJrnl:$J stream.
     Usn {
@@ -586,7 +589,8 @@ fn main() -> Result<()> {
             input,
             output,
             volume,
-        } => ntfs::parse_mft(&input, &output, &volume)?,
+            zone_manifest,
+        } => ntfs::parse_mft(&input, &output, &volume, zone_manifest.as_deref())?,
         Command::Usn {
             input,
             output,

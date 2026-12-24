@@ -10,6 +10,7 @@ fn mft_schema(c: &Connection) -> Result<()> {
     CREATE TABLE IF NOT EXISTS mft_standard_info(record_number INTEGER,file_name TEXT,volume_letter TEXT,created TIMESTAMP,modified TIMESTAMP,accessed TIMESTAMP,mft_modified TIMESTAMP,flags INTEGER,max_versions INTEGER,version_number INTEGER,class_id INTEGER,owner_id INTEGER,security_id INTEGER,quota_charged INTEGER,usn INTEGER);
     CREATE TABLE IF NOT EXISTS mft_file_names(record_number INTEGER,file_name TEXT,volume_letter TEXT,parent_record INTEGER,parent_sequence INTEGER,namespace INTEGER,created TIMESTAMP,modified TIMESTAMP,accessed TIMESTAMP,mft_modified TIMESTAMP,reconstructed_path TEXT,path_status TEXT,is_primary INTEGER,allocated_size INTEGER,real_size INTEGER,flags INTEGER);
     CREATE TABLE IF NOT EXISTS mft_data_attributes(record_number INTEGER,file_name TEXT,volume_letter TEXT,attribute_name TEXT,resident INTEGER,size INTEGER,data_type TEXT DEFAULT 'Default');
+    CREATE TABLE mft_zone_identifiers(stream_rowid INTEGER PRIMARY KEY,attribute_id INTEGER,zone_id INTEGER,host_url TEXT,referrer_url TEXT,zone_text TEXT,status TEXT,source_path TEXT,sha256 TEXT);
     CREATE TABLE mft_source(source_path TEXT,record_size INTEGER,skipped INTEGER);
     CREATE INDEX idx_mft_fn ON mft_file_names(record_number,volume_letter);
     CREATE INDEX idx_mft_data ON mft_data_attributes(record_number,volume_letter);
@@ -39,6 +40,8 @@ impl Name {
 }
 struct Stream {
     name: String,
+    instance: u16,
+    zone: Option<zone::Zone>,
     resident: bool,
     size: u64,
 }
@@ -53,7 +56,15 @@ struct Record {
     streams: Vec<Stream>,
 }
 fn times(v: &[u8]) -> [Option<String>; 4] {
-    [0, 8, 24, 16].map(|off| u64le(v, off).and_then(stamp))
+    // NTFS FILETIME has seven fractional digits. Keep the last tick for SI/FN comparisons.
+    [0, 8, 24, 16].map(|off| {
+        let dt = time::filetime(u64le(v, off)?)?;
+        Some(format!(
+            "{}.{:07} UTC",
+            dt.format("%Y-%m-%d %H:%M:%S"),
+            dt.timestamp_subsec_nanos() / 100
+        ))
+    })
 }
 fn decode(raw: &mut [u8], slot: u64, dirs_only: bool) -> Option<Record> {
     if raw.get(..4)? != b"FILE" || !apply_fixup(raw) || u32le(raw, 28)? as usize != raw.len() {
@@ -142,6 +153,10 @@ fn decode(raw: &mut [u8], slot: u64, dirs_only: bool) -> Option<Record> {
             }
             // A continuation extent isn't a second stream.
             0x80 if resident || u64le(a, 16)? == 0 => row.streams.push(Stream {
+                instance: u16le(a, 14)?,
+                zone: attr_name
+                    .eq_ignore_ascii_case("Zone.Identifier")
+                    .then(|| zone::Zone::read(resident.then_some(value))),
                 name: attr_name,
                 resident,
                 size: if resident {
@@ -277,7 +292,12 @@ pub(super) fn resolve(
     (None, "depth limit")
 }
 
-pub fn parse_mft(input: &Path, output: &Path, volume: &str) -> Result<usize> {
+pub fn parse_mft(
+    input: &Path,
+    output: &Path,
+    volume: &str,
+    manifest: Option<&Path>,
+) -> Result<usize> {
     let size = record_size(input)?;
     let dirs = directories(input)?;
     let mut db = Connection::open(output)?;
@@ -293,6 +313,8 @@ pub fn parse_mft(input: &Path, output: &Path, volume: &str) -> Result<usize> {
         let mut names =
             tx.prepare("INSERT INTO mft_file_names VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)")?;
         let mut data = tx.prepare("INSERT INTO mft_data_attributes VALUES(?,?,?,?,?,?,?)")?;
+        let mut zones =
+            tx.prepare("INSERT INTO mft_zone_identifiers VALUES(?,?,?,?,?,?,?,NULL,NULL)")?;
         visit(input, size, false, |r, offset| {
             let mut path = None;
             let mut status = "no filename";
@@ -352,6 +374,17 @@ pub fn parse_mft(input: &Path, output: &Path, volume: &str) -> Result<usize> {
                     stream.size,
                     kind
                 ])?;
+                if let Some(z) = &stream.zone {
+                    zones.execute(params![
+                        tx.last_insert_rowid(),
+                        stream.instance,
+                        z.id,
+                        z.host,
+                        z.referrer,
+                        z.text,
+                        z.status
+                    ])?;
+                }
             }
             let mut t: [Option<String>; 4] = Default::default();
             let mut attrs = None;
@@ -417,6 +450,9 @@ pub fn parse_mft(input: &Path, output: &Path, volume: &str) -> Result<usize> {
         "INSERT INTO mft_source VALUES(?,?,?)",
         params![input.to_string_lossy(), size, skipped],
     )?;
+    if let Some(log) = manifest {
+        zone::resolve_extracted(&tx, input, log)?;
+    }
     tx.commit()?;
     Ok(count)
 }

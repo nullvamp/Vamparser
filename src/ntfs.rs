@@ -70,6 +70,7 @@ fn apply_fixup(record: &mut [u8]) -> bool {
 }
 
 mod mft;
+mod zone;
 pub use mft::parse_mft;
 
 fn reason_text(v: u32) -> String {
@@ -413,7 +414,7 @@ mod tests {
         let input = root.join("$MFT");
         fs::write(&input, vec![0u8; 1024]).unwrap();
         let output = root.join("mft.db");
-        assert_eq!(parse_mft(&input, &output, "C:").unwrap(), 0);
+        assert_eq!(parse_mft(&input, &output, "C:", None).unwrap(), 0);
         let db = Connection::open(output).unwrap();
         let count: i64 = db
             .query_row("SELECT count(*) FROM mft_records", [], |r| r.get(0))

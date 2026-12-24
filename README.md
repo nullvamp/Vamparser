@@ -138,6 +138,8 @@ vamparser.exe correlate --mft mft.db --usn usn.db --output mft-usn.db
 
 The optional `usn --mft` argument takes a raw MFT. It uses the journal name and matching parent references to build a path for each V2 change. The parent folders come from the collected snapshot and may have changed since the event. Without an MFT, the journal still parses normally.
 
+The MFT parser keeps seven fractional digits for Standard Information and File Name times. Join `mft_zone_identifiers.stream_rowid` to `mft_data_attributes.rowid` for the zone ID, download and referrer URLs, decoded text and read status. The parser reads resident streams directly. For a VampHunt disk import, `mft --zone-manifest` accepts the matching `AUDIT/Disk-*.files.jsonl` file to verify a separately extracted stream against its volume, record, attribute ID, size and SHA-256.
+
 The separate `correlate` command takes two SQLite databases. Its path describes the primary MFT name. Check `mft_file_names` for other names and `journal_paths` for the name recorded during a change. See [Windows coverage](WINDOWS_COVERAGE.md) for limits.
 
 Run `vamparser.exe --help` or `vamparser.exe <command> --help` for the complete command list.
